@@ -1,0 +1,114 @@
+diff --git a/code_server_proxy.cjs b/code_server_proxy.cjs
+index 6070693..34227aa 100644
+--- a/code_server_proxy.cjs
++++ b/code_server_proxy.cjs
+@@ -19,11 +19,21 @@ function start(config) {
+     : "";
+   // Only the authenticated adapter has a TCP listener. Unix permissions keep
+   // the auth-none upstream inaccessible to other users on a shared host.
++  // Windows patch: no unix sockets / file modes there - listen on a named pipe
++  // and launch code-server's bundled node.exe with the app directory instead.
++  const isWin = process.platform === "win32";
+   const directory = fs.mkdtempSync(
+     path.join(os.tmpdir(), "openhands-code-server-"),
+   );
+-  fs.chmodSync(directory, 0o700);
+-  const socketPath = path.join(directory, "editor.sock");
++  if (!isWin) fs.chmodSync(directory, 0o700);
++  const socketPath = isWin
++    ? "\\\\.\\pipe\\openhands-editor-" +
++      crypto
++        .createHash("sha256")
++        .update("editor-" + String(config.port) + "-" + String(config.token))
++        .digest("hex")
++        .slice(0, 16)
++    : path.join(directory, "editor.sock");
+   const digest = crypto
+     .createHmac("sha256", config.token)
+     .update("editor-session")
+@@ -198,30 +208,44 @@ function start(config) {
+   delete env.PASSWORD;
+   delete env.HASHED_PASSWORD;
+   delete env.NODE_OPTIONS;
++  const childArgs = [
++    "--config",
++    isWin ? "NUL" : "/dev/null",
++    "--auth",
++    "none",
++    "--socket",
++    socketPath,
++    ...(isWin
++      ? []
++      : [
++          "--socket-mode",
++          "0600",
++          "--session-socket",
++          path.join(directory, "session.sock"),
++        ]),
++    "--disable-telemetry",
++    "--disable-update-check",
++    "--disable-proxy",
++    "--disable-workspace-trust",
++    "--user-data-dir",
++    isWin
++      ? path.join(
++          os.homedir(),
++          "AppData",
++          "Local",
++          "openhands-code-server",
++          String(config.port),
++        )
++      : path.join(
++          os.homedir(),
++          ".local/share/openhands-code-server",
++          String(config.port),
++        ),
++  ];
+   const child = spawn(
+-    path.join(config.root, "bin/code-server"),
+-    [
+-      "--config",
+-      "/dev/null",
+-      "--auth",
+-      "none",
+-      "--socket",
+-      socketPath,
+-      "--socket-mode",
+-      "0600",
+-      "--session-socket",
+-      path.join(directory, "session.sock"),
+-      "--disable-telemetry",
+-      "--disable-update-check",
+-      "--disable-proxy",
+-      "--disable-workspace-trust",
+-      "--user-data-dir",
+-      path.join(
+-        os.homedir(),
+-        ".local/share/openhands-code-server",
+-        String(config.port),
+-      ),
+-    ],
++    // Win: run the bundled node.exe on the app dir (same as bin\code-server.cmd)
++    isWin ? process.execPath : path.join(config.root, "bin/code-server"),
++    isWin ? [config.root, ...childArgs] : childArgs,
+     { env, stdio: ["ignore", "pipe", "pipe"] },
+   );
+   child.stdout.pipe(process.stdout);
+@@ -235,7 +259,7 @@ function start(config) {
+   };
+   let listening = false;
+   const timer = setInterval(() => {
+-    if (!fs.existsSync(socketPath)) return;
++    if (!isWin && !fs.existsSync(socketPath)) return;
+     const probe = net.connect(socketPath);
+     probe.on("error", () => {});
+     probe.on("connect", () => {
+@@ -243,7 +267,7 @@ function start(config) {
+       if (listening) return;
+       listening = true;
+       clearInterval(timer);
+-      server.listen(config.port, "0.0.0.0", () =>
++      server.listen(config.port, isWin ? "127.0.0.1" : "0.0.0.0", () =>
+         console.log("OpenHands editor ready"),
+       );
+     });

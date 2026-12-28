@@ -1,0 +1,31 @@
+diff --git a/vscode_service.py b/vscode_service.py
+index 3d20f8a..835a348 100644
+--- a/vscode_service.py
++++ b/vscode_service.py
+@@ -191,6 +191,12 @@ class VSCodeService:
+             os.killpg(self.process.pid, sig)
+         except ProcessLookupError:
+             pass
++        except AttributeError:
++            # Windows patch: no os.killpg on Windows; terminate the process.
++            try:
++                self.process.terminate()
++            except ProcessLookupError:
++                pass
+ 
+     async def _wait_for_exit(self) -> None:
+         """Wait for the launcher to exit and for node to release the port."""
+@@ -224,8 +230,12 @@ class VSCodeService:
+                 "basePath": self.server_base_path,
+             }
+         ).encode()
++        node_binary = self.openvscode_server_root / "lib" / "node"
++        if os.name == "nt":
++            # Windows patch: the bundled runtime is lib/node.exe
++            node_binary = node_binary.with_suffix(".exe")
+         self.process = await asyncio.create_subprocess_exec(
+-            str(self.openvscode_server_root / "lib" / "node"),
++            str(node_binary),
+             str(self._proxy_script_path()),
+             stdin=asyncio.subprocess.PIPE,
+             stdout=asyncio.subprocess.PIPE,
