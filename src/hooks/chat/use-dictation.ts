@@ -9,6 +9,16 @@ import {
 export type DictationStatus =
   "idle" | "starting" | "recording" | "transcribing";
 
+// Local OpenAI-compatible transcription proxy started together with OpenHands
+// (see 语音转写代理.mjs). It records WAV audio in the browser and forwards it
+// to DashScope qwen3-asr-flash, which works reliably on this machine where the
+// browser's built-in Web Speech online service is unreachable.
+export const LOCAL_TRANSCRIPTION_ENDPOINT: TranscriptionEndpoint = {
+  baseUrl: "http://127.0.0.1:8766/v1",
+  apiKey: "",
+  model: "qwen3-asr-flash",
+};
+
 // Web Speech API types are not in lib.dom; this is the subset we use.
 interface SpeechRecognitionResultLike {
   isFinal?: boolean;
@@ -38,6 +48,11 @@ interface DictationSession {
   cancel: () => void;
 }
 
+interface WavRecording {
+  stop: () => Blob;
+  cancel: () => void;
+}
+
 // How long to wait for onend after the user clicks stop before finalizing
 // anyway. Browsers can stall recognition.stop() when the speech service hangs.
 const STOP_FINALIZE_TIMEOUT_MS = 1500;
@@ -45,6 +60,8 @@ const STOP_FINALIZE_TIMEOUT_MS = 1500;
 // Browser speech recognition silently ends after a few seconds of silence (or
 // a ~60s session cap). Not a fatal error: restart and keep listening.
 const MAX_CONSECUTIVE_SPEECH_ERRORS = 3;
+
+const TARGET_SAMPLE_RATE = 16000;
 
 export function formatDictationTranscript(parts: string[]): string {
   let result = "";
@@ -74,16 +91,156 @@ function getSpeechRecognition(): SpeechRecognitionConstructor | undefined {
   return speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition;
 }
 
+type AudioContextCtor = typeof AudioContext;
+
+function getAudioContextCtor(): AudioContextCtor | undefined {
+  if (typeof window === "undefined") return undefined;
+  const audioWindow = window as Window & {
+    AudioContext?: AudioContextCtor;
+    webkitAudioContext?: AudioContextCtor;
+  };
+  return audioWindow.AudioContext ?? audioWindow.webkitAudioContext;
+}
+
 const canRecordAudio = () =>
-  typeof MediaRecorder !== "undefined" &&
-  !!navigator.mediaDevices?.getUserMedia;
+  !!navigator.mediaDevices?.getUserMedia && !!getAudioContextCtor();
+
+/** Concatenate the PCM chunks captured by the ScriptProcessorNode. */
+function mergeChunks(chunks: Float32Array[]): Float32Array {
+  let total = 0;
+  for (const chunk of chunks) total += chunk.length;
+  const merged = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged;
+}
+
+/** Linear-interpolation resample so the WAV can be kept small (16 kHz mono). */
+export function resampleTo16k(
+  samples: Float32Array,
+  inputRate: number,
+  targetRate = TARGET_SAMPLE_RATE,
+): Float32Array {
+  if (inputRate === targetRate) return samples;
+  const ratio = inputRate / targetRate;
+  const length = Math.max(1, Math.round(samples.length / ratio));
+  const output = new Float32Array(length);
+  for (let i = 0; i < length; i += 1) {
+    const position = i * ratio;
+    const lower = Math.floor(position);
+    const fraction = position - lower;
+    const s0 = samples[lower] ?? 0;
+    const s1 = samples[Math.min(lower + 1, samples.length - 1)] ?? s0;
+    output[i] = s0 + (s1 - s0) * fraction;
+  }
+  return output;
+}
+
+/** Encode mono float samples as a 16-bit PCM WAV blob. */
+export function encodeWav(samples: Float32Array, sampleRate: number): Blob {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeString = (offset: number, value: string) => {
+    for (let i = 0; i < value.length; i += 1) {
+      view.setUint8(offset + i, value.charCodeAt(i));
+    }
+  };
+  writeString(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeString(8, "WAVE");
+  writeString(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+  let offset = 44;
+  for (let i = 0; i < samples.length; i += 1, offset += 2) {
+    const sample = Math.max(-1, Math.min(1, samples[i] ?? 0));
+    view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+/**
+ * Capture microphone audio continuously with Web Audio and return a handle
+ * that produces a WAV blob when the user clicks Stop. Unlike Web Speech this
+ * never auto-stops on silence and never calls an online browser service.
+ */
+async function startWavRecording(): Promise<WavRecording> {
+  const AudioCtx = getAudioContextCtor();
+  if (!AudioCtx) throw new Error("AudioContext is not available");
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+    },
+  });
+  const audioContext = new AudioCtx();
+  if (audioContext.state === "suspended") {
+    try {
+      await audioContext.resume();
+    } catch {
+      // Ignore resume failures; capture will still work if the context runs.
+    }
+  }
+  const source = audioContext.createMediaStreamSource(stream);
+  const processor = audioContext.createScriptProcessor(4096, 1, 1);
+  // ScriptProcessor must be connected to the destination to keep firing, but
+  // route it through a zero-gain node so the microphone is not played back.
+  const silentGain = audioContext.createGain();
+  silentGain.gain.value = 0;
+  const chunks: Float32Array[] = [];
+  let active = true;
+
+  processor.onaudioprocess = (event) => {
+    if (!active) return;
+    chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+  };
+  source.connect(processor);
+  processor.connect(silentGain);
+  silentGain.connect(audioContext.destination);
+
+  const cleanup = () => {
+    active = false;
+    try {
+      processor.onaudioprocess = null;
+      source.disconnect();
+      processor.disconnect();
+      silentGain.disconnect();
+    } catch {
+      // Best-effort cleanup only.
+    }
+    stream.getTracks().forEach((track) => track.stop());
+    void audioContext.close().catch(() => {});
+  };
+
+  return {
+    stop: () => {
+      const sampleRate = audioContext.sampleRate;
+      cleanup();
+      const merged = mergeChunks(chunks);
+      const resampled = resampleTo16k(merged, sampleRate);
+      return encodeWav(resampled, TARGET_SAMPLE_RATE);
+    },
+    cancel: cleanup,
+  };
+}
 
 async function transcribe(
   audio: Blob,
   endpoint: TranscriptionEndpoint,
 ): Promise<string> {
   // Whisper servers infer the codec from the file extension.
-  const extension = audio.type.split(/[/;]/)[1] || "webm";
+  const extension = audio.type.split(/[/;]/)[1] || "wav";
   const body = new FormData();
   body.append("file", audio, `dictation.${extension}`);
   body.append("model", endpoint.model || DEFAULT_TRANSCRIPTION_MODEL);
@@ -91,7 +248,7 @@ async function transcribe(
   // Without a timeout a stalled transcription request keeps the button in the
   // busy state forever.
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 60000);
+  const timer = setTimeout(() => controller.abort(), 120000);
   let response: Response;
   try {
     response = await fetch(
@@ -122,16 +279,18 @@ interface UseDictationOptions {
 
 /**
  * Push-to-toggle dictation. Uses the configured OpenAI-compatible endpoint
- * when set, otherwise the browser's speech recognition.
+ * when set, otherwise the bundled local transcription proxy; falls back to
+ * browser speech recognition only when audio recording is unavailable.
  */
 export function useDictation({ onTranscript, onError }: UseDictationOptions) {
   const [status, setStatus] = React.useState<DictationStatus>("idle");
   const sessionRef = React.useRef<DictationSession | null>(null);
   const mountedRef = React.useRef(true);
-  const endpoint = readTranscriptionEndpoint();
-  const isSupported = endpoint.baseUrl
-    ? canRecordAudio()
-    : !!getSpeechRecognition();
+  const configuredEndpoint = readTranscriptionEndpoint();
+  const endpoint = configuredEndpoint.baseUrl
+    ? configuredEndpoint
+    : LOCAL_TRANSCRIPTION_ENDPOINT;
+  const isSupported = canRecordAudio() || !!getSpeechRecognition();
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -289,41 +448,45 @@ export function useDictation({ onTranscript, onError }: UseDictationOptions) {
     // Enter "starting" before the permission prompt so further clicks are
     // ignored instead of opening a second, untracked stream.
     setStatus("starting");
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const recording = await startWavRecording();
     if (!mountedRef.current) {
-      stream.getTracks().forEach((track) => track.stop());
+      recording.cancel();
       return;
     }
-    const recorder = new MediaRecorder(stream);
-    const chunks: Blob[] = [];
     let cancelled = false;
 
-    recorder.ondataavailable = (event) => chunks.push(event.data);
-    recorder.onstop = async () => {
-      stream.getTracks().forEach((track) => track.stop());
-      sessionRef.current = null;
-      if (cancelled) return;
-
-      setStatus("transcribing");
-      try {
-        const text = await transcribe(
-          new Blob(chunks, { type: recorder.mimeType }),
-          target,
-        );
-        if (text) onTranscript(text);
-      } catch (error) {
-        onError(error);
-      } finally {
-        if (mountedRef.current) setStatus("idle");
-      }
-    };
-
-    recorder.start();
     sessionRef.current = {
-      stop: () => recorder.stop(),
+      stop: () => {
+        sessionRef.current = null;
+        if (cancelled) return;
+        let audio: Blob;
+        try {
+          audio = recording.stop();
+        } catch (error) {
+          if (mountedRef.current) setStatus("idle");
+          onError(error);
+          return;
+        }
+        // Header-only WAV: user clicked stop before any audio was captured.
+        if (audio.size <= 44) {
+          if (mountedRef.current) setStatus("idle");
+          return;
+        }
+        setStatus("transcribing");
+        void (async () => {
+          try {
+            const text = await transcribe(audio, target);
+            if (!cancelled && mountedRef.current && text) onTranscript(text);
+          } catch (error) {
+            if (!cancelled && mountedRef.current) onError(error);
+          } finally {
+            if (mountedRef.current) setStatus("idle");
+          }
+        })();
+      },
       cancel: () => {
         cancelled = true;
-        recorder.stop();
+        recording.cancel();
       },
     };
     setStatus("recording");
@@ -337,13 +500,14 @@ export function useDictation({ onTranscript, onError }: UseDictationOptions) {
     if (status !== "idle") return;
 
     try {
-      const Recognition = getSpeechRecognition();
-      if (endpoint.baseUrl) {
+      if (canRecordAudio()) {
         await startRecording(endpoint);
-      } else if (Recognition) {
-        startSpeechRecognition(Recognition);
+        return;
       }
+      const Recognition = getSpeechRecognition();
+      if (Recognition) startSpeechRecognition(Recognition);
     } catch (error) {
+      sessionRef.current = null;
       setStatus("idle");
       onError(error);
     }

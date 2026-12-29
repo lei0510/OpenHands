@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useDictation } from "./use-dictation";
 
-type Handler<T = unknown> = ((event: T) => void) | null;
+type Handler<T = void> = ((event: T) => void) | null;
 
 class MockSpeechRecognition {
   static instances: MockSpeechRecognition[] = [];
